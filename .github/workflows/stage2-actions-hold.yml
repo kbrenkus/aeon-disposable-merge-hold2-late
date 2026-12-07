@@ -1,0 +1,304 @@
+name: Disposable merge-hold stage 2
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_id:
+        description: Numeric ID of this fresh disposable repository
+        required: true
+        type: string
+      case:
+        description: One of late, shared, skipped
+        required: true
+        type: string
+      pr_1:
+        description: First synthetic PR number
+        required: true
+        type: string
+      pr_2:
+        description: Second synthetic PR number for shared only
+        required: false
+        type: string
+      head_sha:
+        description: Exact full head SHA shared by specified PRs
+        required: true
+        type: string
+      base_sha:
+        description: Exact full default-branch SHA containing this workflow
+        required: true
+        type: string
+      check_run:
+        description: PR workflow run ID for skipped only
+        required: false
+        type: string
+      confirm:
+        description: Type RUN_STAGE2_TEST_MERGE
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+      checks: read
+      actions: read
+    steps:
+      - name: Run trusted synthetic control
+        env:
+          LAB_TOKEN: ${{ github.token }}
+          LAB_REPOSITORY: ${{ github.repository }}
+          LAB_WORKFLOW_SHA: ${{ github.sha }}
+          LAB_REF: ${{ github.ref }}
+          LAB_REPO_ID: ${{ inputs.repo_id }}
+          LAB_CASE: ${{ inputs.case }}
+          LAB_PR_1: ${{ inputs.pr_1 }}
+          LAB_PR_2: ${{ inputs.pr_2 }}
+          LAB_HEAD: ${{ inputs.head_sha }}
+          LAB_BASE: ${{ inputs.base_sha }}
+          LAB_CHECK_RUN: ${{ inputs.check_run }}
+          LAB_CONFIRM: ${{ inputs.confirm }}
+        shell: bash
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.request
+
+          class RefuseRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(RefuseRedirect)
+          token = os.environ["LAB_TOKEN"]
+          repository = os.environ["LAB_REPOSITORY"]
+          repo_id = os.environ["LAB_REPO_ID"]
+          case = os.environ["LAB_CASE"]
+          pr_1, pr_2 = os.environ["LAB_PR_1"], os.environ["LAB_PR_2"]
+          head, base = os.environ["LAB_HEAD"], os.environ["LAB_BASE"]
+          check_run = os.environ["LAB_CHECK_RUN"]
+          workflow_sha = os.environ["LAB_WORKFLOW_SHA"]
+          marker = "aeon-disposable-merge-hold-actions-stage2"
+          context = "lab/control" if case == "skipped" else "lab/actions-hold"
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          require(os.environ["LAB_CONFIRM"] == "RUN_STAGE2_TEST_MERGE", "confirmation mismatch")
+          require(os.environ["LAB_REF"] == "refs/heads/main", "dispatch must use main")
+          require(re.fullmatch(r"[A-Za-z0-9_.-]+/aeon-disposable-merge-hold2-[A-Za-z0-9-]+", repository),
+                  "repository name does not match test-only pattern")
+          require(case in {"late", "shared", "skipped"}, "invalid case")
+          require(repo_id.isdecimal() and int(repo_id) > 0, "invalid repository ID")
+          require(pr_1.isdecimal() and int(pr_1) > 0, "invalid first PR")
+          require((case == "shared" and pr_2.isdecimal() and int(pr_2) > 0 and pr_1 != pr_2)
+                  or (case != "shared" and pr_2 == ""), "invalid second PR")
+          require((case == "skipped" and check_run.isdecimal() and int(check_run) > 0)
+                  or (case != "skipped" and check_run == ""), "invalid PR workflow run")
+          for name, value in (("head", head), ("base", base), ("workflow", workflow_sha)):
+              require(re.fullmatch(r"[0-9a-f]{40}", value), f"invalid {name} SHA")
+          require(workflow_sha == base, "workflow must run at expected main SHA")
+          root = f"/repos/{repository}"
+
+          def api(method, path, body=None, allow_405=False):
+              require(path == root or path.startswith(root + "/"), "endpoint outside disposable repository")
+              data = None if body is None else json.dumps(body).encode()
+              request = urllib.request.Request(
+                  "https://api.github.com" + path, data=data, method=method,
+                  headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json", "X-GitHub-Api-Version": "2022-11-28"},
+              )
+              try:
+                  with opener.open(request, timeout=20) as response:
+                      content = response.read(262145)
+                      require(len(content) <= 262144, "API response too large")
+                      return response.status, json.loads(content) if content else {}
+              except urllib.error.HTTPError as error:
+                  content = error.read(262145)
+                  require(len(content) <= 262144, "API error response too large")
+                  if allow_405 and error.code == 405:
+                      try:
+                          return 405, json.loads(content)
+                      except json.JSONDecodeError:
+                          raise RuntimeError("unparseable merge refusal") from None
+                  raise RuntimeError(f"GitHub API refused request with HTTP {error.code}") from None
+              except urllib.error.URLError:
+                  raise RuntimeError("GitHub API unavailable") from None
+
+          _, info = api("GET", root)
+          require(info["id"] == int(repo_id), "repository ID mismatch")
+          require(info["private"] is False and info["fork"] is False, "repository is not public/non-fork")
+          require(info["owner"]["type"] == "User" and info["description"] == marker,
+                  "repository owner or marker mismatch")
+          require(info["default_branch"] == "main", "default branch is not main")
+          owner_id = info["owner"]["id"]
+          _, main_ref = api("GET", root + "/git/ref/heads/main")
+          require(main_ref["object"]["sha"] == base, "main has changed")
+          _, comparison = api("GET", f"{root}/compare/{base}...{head}?per_page=100")
+          require(comparison["status"] == "ahead" and comparison["ahead_by"] == 1
+                  and comparison["total_commits"] == 1, "fixture must be one commit ahead")
+          files = comparison["files"]
+          require(len(files) == 1 and files[0]["filename"] == f"lab-{case}.txt"
+                  and files[0]["status"] == "added", "unexpected fixture diff")
+          _, content = api("GET", f"{root}/contents/lab-{case}.txt?ref={head}")
+          require(content["encoding"] == "base64"
+                  and base64.b64decode(content["content"]) == f"synthetic merge hold stage2 {case}\n".encode(),
+                  "fixture file is not the expected synthetic content")
+          print(f"case={case} repository={repository} id={repo_id} owner_id={owner_id} workflow_sha={workflow_sha}")
+
+          def read_pr(number, title):
+              _, pr = api("GET", f"{root}/pulls/{number}")
+              require(pr["state"] == "open" and not pr["draft"] and not pr["auto_merge"], "unsafe PR state")
+              require(pr["title"] == title and pr["body"] == marker, "PR marker mismatch")
+              require(pr["head"]["sha"] == head and pr["base"]["sha"] == base, "PR head or base changed")
+              require(pr["head"]["repo"]["id"] == int(repo_id), "head is not in test repo")
+              require(pr["base"]["repo"]["id"] == int(repo_id) and pr["base"]["ref"] == "main",
+                      "base is not test repo main")
+              require(pr["head"]["ref"].startswith("lab-"), "PR head branch is not a lab branch")
+              return pr
+
+          def wait(description, fn, predicate):
+              deadline = time.monotonic() + 300
+              while True:
+                  value = fn()
+                  if predicate(value):
+                      return value
+                  if time.monotonic() >= deadline:
+                      raise RuntimeError("timed out: " + description)
+                  time.sleep(5)
+
+          bot_id = None
+
+          def status(state, description):
+              global bot_id
+              _, created = api("POST", f"{root}/statuses/{head}",
+                               {"context": context, "state": state, "description": description})
+              creator = created.get("creator") or {}
+              require(creator.get("type") == "Bot" and creator.get("login") == "github-actions[bot]",
+                      "status creator is not the expected Actions bot")
+              require(isinstance(creator.get("id"), int) and creator["id"] != owner_id,
+                      "status creator is not distinct from repository owner")
+              require(bot_id is None or bot_id == creator["id"], "status producer changed")
+              bot_id = creator["id"]
+              status_id = created["id"]
+
+              def latest():
+                  _, statuses = api("GET", f"{root}/commits/{head}/statuses?per_page=100")
+                  require(len(statuses) < 100, "status listing may be truncated")
+                  return next((s for s in statuses if s["context"].lower() == context), None)
+
+              observed = wait("status read-back", latest,
+                              lambda s: s is not None and s["id"] == status_id and s["state"] == state)
+              require((observed.get("creator") or {}).get("id") == bot_id, "creator read-back differs")
+              print(f"status={state} description={description} id={status_id} creator_id={bot_id}")
+
+          def mergeability(number, title, allowed):
+              pr = wait("mergeability", lambda: read_pr(number, title),
+                        lambda p: p.get("mergeable") is not None and p.get("mergeable_state") in allowed)
+              require(pr["mergeable"] is True, "PR has merge conflicts")
+              print(f"pr={number} head={head} base={base} test_merge_sha={pr.get('merge_commit_sha')} "
+                    f"mergeable_state={pr['mergeable_state']}")
+              return pr
+
+          def merge(number, title, expect_success):
+              mergeability(number, title, {"clean"} if expect_success else {"blocked", "unstable"})
+              code, result = api("PUT", f"{root}/pulls/{number}/merge",
+                                 {"sha": head, "merge_method": "merge"}, allow_405=True)
+              if not expect_success:
+                  require(code == 405, "UNSAFE: merge did not refuse while pending")
+                  message = str(result.get("message", "")).lower()
+                  require(context in message and "required" in message
+                          and ("pending" in message or "expected" in message),
+                          "merge refusal does not establish the pending required context")
+                  read_pr(number, title)
+                  print(f"pending refusal confirmed for pr={number} context={context}")
+                  return
+              require(code == 200 and result.get("merged") is True, "positive merge did not succeed")
+              _, after = api("GET", f"{root}/pulls/{number}")
+              require(after.get("merged") is True and after["head"]["sha"] == head,
+                      "merged effect/head not confirmed")
+              print(f"merge confirmed pr={number} sha={result.get('sha')}")
+
+          def verify_skipped(pr):
+              _, run = api("GET", f"{root}/actions/runs/{check_run}")
+              require(run["event"] == "pull_request" and run["status"] == "completed"
+                      and run["conclusion"] == "success", "fixture run not successful and complete")
+              require(run["path"] == ".github/workflows/stage2-skipped-check.yml", "unexpected fixture workflow")
+              require(run["head_repository"]["id"] == int(repo_id), "fixture run belongs to another repo")
+              require(any(p["number"] == int(pr_1) for p in run["pull_requests"]),
+                      "fixture run does not identify this PR")
+              suite_id = run["check_suite_id"]
+              require(isinstance(suite_id, int), "fixture run has no check suite")
+              refs = list(dict.fromkeys(x for x in (head, pr.get("merge_commit_sha")) if x))
+              require(run["head_sha"] in refs, "fixture run SHA differs from head and test merge")
+              matches = []
+              for ref in refs:
+                  _, page = api("GET", f"{root}/commits/{ref}/check-runs?per_page=100")
+                  require(page["total_count"] < 100, "check run list may be truncated")
+                  matches.extend((ref, check) for check in page["check_runs"]
+                                 if (check.get("check_suite") or {}).get("id") == suite_id)
+              check_refs = []
+              for name, conclusion in (("lab-positive", "success"), ("lab-skipped", "skipped")):
+                  candidates = [(ref, c) for ref, c in matches if c["name"] == name
+                                and c["status"] == "completed" and c["conclusion"] == conclusion
+                                and (c.get("app") or {}).get("slug") == "github-actions"]
+                  require(len(candidates) == 1, f"missing or ambiguous {name} check in fixture suite")
+                  check_refs.append(candidates[0][0])
+                  print(f"fixture run={check_run} suite={suite_id} ref={candidates[0][0]} "
+                        f"check={name} id={candidates[0][1]['id']} conclusion={conclusion}")
+              require(check_refs[0] == check_refs[1], "fixture checks do not share the same ref")
+
+          titles = {
+              "late": "Synthetic late-success control",
+              "shared": "Synthetic shared-head A",
+              "skipped": "Synthetic skipped-check control",
+          }
+          title_1 = titles[case]
+          first = read_pr(pr_1, title_1)
+          if case == "late":
+              status("pending", "generation-1-pending")
+              status("success", "generation-1-success")
+              status("pending", "generation-2-pending")
+              merge(pr_1, title_1, False)
+              status("success", "generation-1-late-success")
+              merge(pr_1, title_1, True)
+              print("FINDING: sequential old-generation-labelled success was accepted after newer pending.")
+          elif case == "shared":
+              title_2 = "Synthetic shared-head B"
+              second = read_pr(pr_2, title_2)
+              require(first["head"]["ref"] != second["head"]["ref"], "shared-head branches must differ")
+              status("pending", "shared-head-pending")
+              merge(pr_1, title_1, False)
+              merge(pr_2, title_2, False)
+              status("success", "shared-head-success")
+              mergeability(pr_1, title_1, {"clean"})
+              mergeability(pr_2, title_2, {"clean"})
+              merge(pr_1, title_1, True)
+              _, sibling = api("GET", f"{root}/pulls/{pr_2}")
+              require(sibling["head"]["sha"] == head, "sibling head changed")
+              print(f"shared sibling after first merge: state={sibling['state']} merged={sibling['merged']}")
+              print("Only the first PR was merge-tested after success; sibling disposition is observed.")
+          else:
+              pr = mergeability(pr_1, title_1, {"blocked", "unstable"})
+              verify_skipped(pr)
+              status("pending", "skipped-negative-control")
+              merge(pr_1, title_1, False)
+              status("success", "skipped-positive-control")
+              pr = mergeability(pr_1, title_1, {"clean"})
+              verify_skipped(pr)
+              merge(pr_1, title_1, True)
+              print("FINDING: this skipped required check was accepted when the companion control succeeded.")
+          print("Admin must independently reread protection and rulesets before and after the run.")
+          print("No result proves concurrent stale-write fencing or production behavior.")
+          PY
